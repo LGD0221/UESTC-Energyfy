@@ -99,11 +99,17 @@ def _find(pattern: str, text: str, what: str) -> str:
 
 
 def _extract_message(page: str) -> str:
-    for pattern in (r'id="msg"[^>]*>([^<]{2,200})<', r'class="auth_error[^"]*"[^>]*>([^<]{2,200})<',
-                    r'id="showErrorTip"[^>]*>([^<]{2,200})<'):
-        match = re.search(pattern, page)
+    for pattern in (
+        r'id="showErrorTip"[^>]*>(.*?)</(?:span|div|p)>',
+        r'id="msg"[^>]*>(.*?)</(?:span|div|p)>',
+        r'class="auth_error[^"]*"[^>]*>(.*?)</(?:span|div|p)>',
+    ):
+        match = re.search(pattern, page, re.S)
         if match:
-            return html_mod.unescape(match.group(1)).strip()
+            text = re.sub(r"<[^>]+>", "", match.group(1))
+            text = html_mod.unescape(text).strip()
+            if len(text) >= 2:
+                return text[:200]
     return "登录失败（页面没有给出原因）"
 
 
@@ -164,8 +170,11 @@ def login(session: requests.Session, username: str, password: str, fingerprint: 
     if "reAuth" in location or "isMultifactor" in location:
         mfa_page = session.get(location, timeout=25).text
         raise MFARequired(_parse_mfa(mfa_page))
-    if resp.status_code == 200:
-        raise AuthError(_extract_message(resp.text))
+    if resp.status_code in (200, 401):
+        msg = _extract_message(resp.text)
+        if msg == "登录失败（页面没有给出原因）":
+            msg = f"登录被拒绝（HTTP {resp.status_code}，请检查学号密码或是否触发验证码）"
+        raise AuthError(msg)
     raise AuthError("登录返回了意外结果：HTTP " + str(resp.status_code))
 
 

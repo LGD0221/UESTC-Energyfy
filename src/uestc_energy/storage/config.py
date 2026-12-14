@@ -1,0 +1,263 @@
+"""配置与状态读写：config.json 留根目录，其余运行时文件统一收纳到 data/。"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import shutil
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+from . import secret
+from .models import AppConfig
+
+APP_DIR_NAME = "uestc-energy"
+
+DEFAULT: dict[str, Any] = {
+    "intervalMinutes": 30,
+    "thresholdYuan": 10.0,
+    "repeatNotifyHours": 12,
+    "channelTags": [],
+    "channels": [
+        {"tag": "serverchan", "type": "serverchan", "sendKey": "", "enabled": True},
+        {
+            "tag": "qqmail",
+            "type": "email",
+            "smtpHost": "smtp.qq.com",
+            "smtpPort": 465,
+            "username": "",
+            "authCode": "",
+            "to": "",
+            "enabled": False,
+        },
+    ],
+    "users": [],
+    "logLines": 500,
+}
+
+SECRET_FIELDS = {
+    "channels": ("sendKey", "authCode"),
+    "users": ("password",),
+}
+
+
+def app_dir() -> Path:
+    """应用根目录：打包后是 exe 所在目录，源码运行时是项目根目录。"""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    here = Path(__file__).resolve()
+    # src/uestc_energy/storage/config.py -> parents[2] == src -> parents[3] == repo root
+    if len(here.parents) >= 4 and here.parents[2].name == "src":
+        return here.parents[3]
+    return here.parents[2]
+
+
+def config_path() -> Path:
+    return app_dir() / "config.json"
+
+
+def data_dir() -> Path:
+    return app_dir() / "data"
+
+
+def logs_dir() -> Path:
+    return data_dir() / "logs"
+
+
+def state_path() -> Path:
+    return data_dir() / "state.json"
+
+
+def history_path() -> Path:
+    return data_dir() / "history.db"
+
+
+def migrate_legacy_files(root: Path | None = None) -> list[str]:
+    """将旧版本留在根目录的 state.json / app.log / startup.log 自动迁移到 data/。"""
+    base = root or app_dir()
+    target_data = base / "data"
+    target_logs = target_data / "logs"
+    moves = [
+        (base / "state.json", target_data / "state.json"),
+        (base / "app.log", target_logs / "app.log"),
+        (base / "startup.log", target_logs / "startup.log"),
+    ]
+    migrated: list[str] = []
+    for src, dst in moves:
+        if not src.exists() or dst.exists():
+            continue
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dst))
+            migrated.append(src.name)
+        except Exception:
+            continue
+    return migrated
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any], tighten_perm: bool = True) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+    if tighten_perm:
+        secret.tighten(str(path))
+
+
+def _encrypt_collection(items: list[dict[str, Any]] | None, fields: tuple[str, ...]) -> list[dict[str, Any]]:
+    out = []
+    for item in items or []:
+        item = dict(item)
+        for field in fields:
+            if item.get(field):
+                item[field] = secret.protect(str(item[field]))
+        out.append(item)
+    return out
+
+
+def _decrypt_collection(items: list[dict[str, Any]] | None, fields: tuple[str, ...]) -> list[dict[str, Any]]:
+    out = []
+    for item in items or []:
+        item = dict(item)
+        for field in fields:
+            if item.get(field):
+                try:
+                    item[field] = secret.unprotect(str(item[field]))
+                except ValueError:
+                    item[field] = ""
+        out.append(item)
+    return out
+
+
+def load() -> dict[str, Any]:
+    """读配置；缺文件就按默认值创建，并自动迁移旧版运行时文件。"""
+    migrate_legacy_files()
+    path = config_path()
+    if not path.exists():
+        cfg = copy.deepcopy(DEFAULT)
+        save(cfg, plain=True)
+        return cfg
+    with open(path, "r", encoding="utf-8") as fh:
+        raw = json.load(fh)
+    cfg = copy.deepcopy(DEFAULT)
+    cfg.update(raw)
+    for key, fields in SECRET_FIELDS.items():
+        cfg[key] = _decrypt_collection(cfg.get(key), fields)
+    return AppConfig.from_dict(cfg).to_dict()
+
+
+def save(cfg: dict[str, Any], plain: bool = False) -> None:
+    normalized = AppConfig.from_dict(cfg).to_dict()
+    out = copy.deepcopy(normalized)
+    if not plain:
+        for key, fields in SECRET_FIELDS.items():
+            out[key] = _encrypt_collection(out.get(key), fields)
+    _atomic_write_json(config_path(), out, tighten_perm=True)
+
+
+def load_state() -> dict[str, Any]:
+    migrate_legacy_files()
+    try:
+        with open(state_path(), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_state(state: dict[str, Any]) -> None:
+    try:
+        _atomic_write_json(state_path(), state, tighten_perm=True)
+    except Exception:
+        pass
+
+
+def mask_secret(value: str, preview_ends: bool = False) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if preview_ends and len(text) > 10:
+        return text[:6] + "…" + text[-4:]
+    return "••••••"
+
+
+def mask_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    """生成可供 Web UI 展示的脱敏配置（绝不把明文密码/密钥发给浏览器）。"""
+    normalized = AppConfig.from_dict(cfg).to_dict()
+    users = []
+    for u in normalized.get("users") or []:
+        item = dict(u)
+        pwd = str(item.pop("password", "") or "")
+        item["hasPassword"] = bool(pwd)
+        users.append(item)
+
+    channels = []
+    for ch in normalized.get("channels") or []:
+        item = dict(ch)
+        send_key = str(item.pop("sendKey", "") or "")
+        auth_code = str(item.pop("authCode", "") or "")
+        item["hasSendKey"] = bool(send_key)
+        item["hasAuthCode"] = bool(auth_code)
+        if item.get("type") == "serverchan":
+            item["targetPreview"] = mask_secret(send_key, preview_ends=True)
+        else:
+            item["targetPreview"] = item.get("username") or ""
+        channels.append(item)
+
+    return {
+        "intervalMinutes": normalized["intervalMinutes"],
+        "thresholdYuan": normalized["thresholdYuan"],
+        "repeatNotifyHours": normalized["repeatNotifyHours"],
+        "channelTags": normalized["channelTags"],
+        "logLines": normalized["logLines"],
+        "users": users,
+        "channels": channels,
+    }
+
+
+class StateStore:
+    """线程安全的运行状态容器：提供统一加锁、脱敏快照与原子持久化。"""
+
+    def __init__(self, initial: dict[str, Any] | None = None, path: Path | None = None) -> None:
+        self._lock = threading.RLock()
+        self._path = path
+        self._data: dict[str, Any] = copy.deepcopy(initial) if initial is not None else load_state()
+
+    @property
+    def lock(self) -> threading.RLock:
+        return self._lock
+
+    @property
+    def data(self) -> dict[str, Any]:
+        return self._data
+
+    def snapshot(self) -> dict[str, Any]:
+        """返回不含加密会话 Cookie 的状态快照，供 UI 展示。"""
+        with self._lock:
+            sessions = self._data.get("sessions") or {}
+            users_state = copy.deepcopy(self._data.get("users") or {})
+            for username, record in users_state.items():
+                if isinstance(record, dict):
+                    record["hasSession"] = bool(sessions.get(username))
+            return {
+                "lastCheckAt": self._data.get("lastCheckAt", 0),
+                "users": users_state,
+                "sessionUsers": sorted(sessions.keys()),
+            }
+
+    def has_session(self, username: str) -> bool:
+        with self._lock:
+            return bool((self._data.get("sessions") or {}).get(username))
+
+    def save(self) -> None:
+        with self._lock:
+            snap = copy.deepcopy(self._data)
+        target = self._path or state_path()
+        try:
+            _atomic_write_json(target, snap, tighten_perm=True)
+        except Exception:
+            pass

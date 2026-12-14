@@ -38,23 +38,27 @@ jobs:
           python -m pip install -r requirements.txt pyinstaller
 
       - name: Compile check
-        run: python -m compileall -q uestc_energy main.py
+        run: python -m compileall -q src/uestc_energy main.py
 
       - name: Run tests
-        run: python -m unittest discover -s tests -v
+        run: python -m unittest discover -t . -s tests -v
 
       - name: Build executable
         run: >
           python -m PyInstaller --noconfirm --onefile --console
           --name uestc-energy
+          --paths src
           --collect-submodules uestc_energy
+          --collect-data uestc_energy
           main.py
 
       - name: Build folder bundle
         run: >
           python -m PyInstaller --noconfirm --onedir --console
           --name uestc-energy
+          --paths src
           --collect-submodules uestc_energy
+          --collect-data uestc_energy
           --distpath dist-onedir --workpath build-onedir --specpath build-onedir
           main.py
 

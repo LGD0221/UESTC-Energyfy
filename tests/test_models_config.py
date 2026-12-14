@@ -1,0 +1,90 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from uestc_energy.storage import config
+from uestc_energy.storage.models import AppConfig, ChannelConfig, UserConfig, split_tags
+
+
+class ModelsAndConfigTests(unittest.TestCase):
+    def test_split_tags_handles_chinese_and_english_commas(self):
+        self.assertEqual(split_tags("serverchan， qqmail, ,ops"), ["serverchan", "qqmail", "ops"])
+        self.assertEqual(split_tags(["a", " b ", ""]), ["a", "b"])
+
+    def test_app_config_roundtrip(self):
+        raw = {
+            "intervalMinutes": 15,
+            "thresholdYuan": 12.5,
+            "repeatNotifyHours": 6,
+            "channelTags": ["serverchan"],
+            "users": [
+                {
+                    "name": "宿舍 A",
+                    "username": "20230001",
+                    "password": "secret-pwd",
+                    "thresholdYuan": 8.0,
+                    "channelTags": ["qqmail"],
+                    "fingerprint": "ABCDEF0123456789",
+                }
+            ],
+            "channels": [
+                {"tag": "serverchan", "type": "serverchan", "sendKey": "SCT1234567890", "enabled": True},
+                {"tag": "qqmail", "type": "email", "username": "a@qq.com", "authCode": "code123", "enabled": False},
+            ],
+        }
+        model = AppConfig.from_dict(raw)
+        dumped = model.to_dict()
+        self.assertEqual(dumped["intervalMinutes"], 15.0)
+        self.assertEqual(dumped["thresholdYuan"], 12.5)
+        self.assertEqual(dumped["users"][0]["thresholdYuan"], 8.0)
+        self.assertEqual(dumped["channels"][1]["smtpHost"], "smtp.qq.com")
+        self.assertEqual(dumped["channels"][1]["smtpPort"], 465)
+
+    def test_mask_config_hides_secrets(self):
+        cfg = {
+            "users": [{"name": "A", "username": "u1", "password": "my-password"}],
+            "channels": [
+                {"tag": "sc", "type": "serverchan", "sendKey": "SCT1234567890XYZ", "enabled": True},
+                {"tag": "em", "type": "email", "username": "u@qq.com", "authCode": "auth-secret", "enabled": True},
+            ],
+        }
+        masked = config.mask_config(cfg)
+        self.assertNotIn("password", masked["users"][0])
+        self.assertTrue(masked["users"][0]["hasPassword"])
+        self.assertNotIn("sendKey", masked["channels"][0])
+        self.assertTrue(masked["channels"][0]["hasSendKey"])
+        self.assertEqual(masked["channels"][0]["targetPreview"], "SCT123…0XYZ")
+        self.assertNotIn("authCode", masked["channels"][1])
+        self.assertTrue(masked["channels"][1]["hasAuthCode"])
+        self.assertEqual(masked["channels"][1]["targetPreview"], "u@qq.com")
+
+    def test_state_store_atomic_save_and_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "state.json"
+            store = config.StateStore(
+                initial={
+                    "lastCheckAt": 100,
+                    "users": {"u1": {"balance": 12.3, "kwh": 20.0}},
+                    "sessions": {"u1": {"cookies": "dpapi:encrypted"}},
+                },
+                path=state_file,
+            )
+            store.save()
+            self.assertTrue(state_file.exists())
+
+            snap = store.snapshot()
+            self.assertNotIn("sessions", snap)
+            self.assertTrue(snap["users"]["u1"]["hasSession"])
+            self.assertEqual(snap["sessionUsers"], ["u1"])
+
+    def test_user_and_channel_dataclasses_defaults(self):
+        user = UserConfig.from_dict({"username": "2023"})
+        self.assertEqual(user.name, "2023")
+        self.assertTrue(user.enabled)
+        ch = ChannelConfig.from_dict({"tag": "t1", "type": "email"})
+        self.assertEqual(ch.smtp_host, "smtp.qq.com")
+        self.assertEqual(ch.smtp_port, 465)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from uestc_energy import api
+from uestc_energy.core import api
 
 
 class FakeResponse:
@@ -60,7 +60,7 @@ class ApiTests(unittest.TestCase):
             {"e": 0, "m": "操作成功", "d": {"fjh": "A-101", "syje": 9.5}},
         ])
 
-        with patch("uestc_energy.api.time.sleep"):
+        with patch("uestc_energy.core.api.time.sleep"):
             result = api.query(session, seconds=1)
 
         self.assertEqual(result["balance"], 9.5)

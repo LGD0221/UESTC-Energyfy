@@ -1,0 +1,906 @@
+"""基于标准库 ThreadingHTTPServer 的本地 REST + SSE + 静态资源服务。"""
+
+from __future__ import annotations
+
+import copy
+import json
+import logging
+import os
+import queue
+import secrets
+import subprocess
+import sys
+import threading
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import parse_qs, urlparse
+
+from .. import __version__
+from ..core import browser_login, notify
+from ..core.client import Client, UserNeedsMFA
+from ..runtime import monitor as monitor_mod, scheduler
+from ..storage import config, log as log_mod
+from ..storage.history import HistoryStore
+from ..storage.models import split_tags
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+STATIC_MIME = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".json": "application/json; charset=utf-8",
+}
+
+
+class EventHub:
+    """SSE 事件广播中心：将状态、倒计时与日志推送到所有已连接的浏览器标签页。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._subscribers: list[queue.Queue[tuple[str, dict[str, Any]]]] = []
+        self._closed = False
+
+    def publish(self, event_type: str, payload: dict[str, Any]) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            subs = list(self._subscribers)
+        for sub in subs:
+            try:
+                sub.put_nowait((event_type, payload))
+            except queue.Full:
+                try:
+                    sub.get_nowait()
+                    sub.put_nowait((event_type, payload))
+                except Exception:
+                    pass
+
+    def subscribe(self) -> queue.Queue[tuple[str, dict[str, Any]]]:
+        sub: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue(maxsize=200)
+        with self._lock:
+            self._subscribers.append(sub)
+        return sub
+
+    def unsubscribe(self, sub: queue.Queue[tuple[str, dict[str, Any]]]) -> None:
+        with self._lock:
+            if sub in self._subscribers:
+                self._subscribers.remove(sub)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            subs = list(self._subscribers)
+        for sub in subs:
+            try:
+                sub.put_nowait(("__close__", {}))
+            except Exception:
+                pass
+
+
+class _EventLogHandler(logging.Handler):
+    def __init__(self, hub: EventHub) -> None:
+        super().__init__()
+        self.hub = hub
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            ts = time.strftime("%H:%M:%S", time.localtime(record.created))
+            msg = record.getMessage()
+            self.hub.publish("log", {
+                "ts": ts,
+                "level": record.levelname,
+                "message": msg,
+                "line": f"{ts} {msg}",
+            })
+        except Exception:
+            pass
+
+
+class AppRuntime:
+    """应用核心运行时：统一协调配置、状态、历史统计、后台监控、登录与定时任务。"""
+
+    def __init__(
+        self,
+        cfg: dict[str, Any] | None = None,
+        state_store: config.StateStore | None = None,
+        history_store: HistoryStore | None = None,
+        on_quit: Callable[[], None] | None = None,
+    ) -> None:
+        config.migrate_legacy_files()
+        log_mod.setup_logging(config.logs_dir())
+        self._cfg_lock = threading.RLock()
+        self._cfg: dict[str, Any] = copy.deepcopy(cfg) if cfg is not None else config.load()
+        self.state_store = state_store if state_store is not None else config.StateStore()
+        self.history_store = history_store if history_store is not None else HistoryStore()
+        self.event_hub = EventHub()
+        self._log_handler = _EventLogHandler(self.event_hub)
+        log_mod.get_logger().addHandler(self._log_handler)
+
+        self._monitor_lock = threading.Lock()
+        self._monitor: monitor_mod.Monitor | None = None
+        self._pending_mfa: dict[str, Client] = {}
+        self._browser_login_lock = threading.Lock()
+        self._browser_login_cancel: threading.Event | None = None
+        self._on_quit = on_quit
+
+    def close(self) -> None:
+        self.cancel_browser_login()
+        self.stop_monitor(silent=True)
+        log_mod.get_logger().removeHandler(self._log_handler)
+        self.event_hub.close()
+
+    def log(self, message: str) -> None:
+        log_mod.emit(message)
+
+    def get_cfg(self) -> dict[str, Any]:
+        with self._cfg_lock:
+            return copy.deepcopy(self._cfg)
+
+    def is_monitoring(self) -> bool:
+        with self._monitor_lock:
+            return bool(self._monitor and self._monitor.is_alive())
+
+    def monitor_info(self) -> dict[str, Any]:
+        with self._monitor_lock:
+            running = bool(self._monitor and self._monitor.is_alive())
+            seconds = self._monitor.remaining_seconds if running and self._monitor else 0
+            return {"running": running, "seconds": seconds}
+
+    def bootstrap(self) -> dict[str, Any]:
+        return {
+            "version": __version__,
+            "configDir": str(config.app_dir()),
+            "dataDir": str(config.data_dir()),
+            "config": config.mask_config(self.get_cfg()),
+            "state": self.state_store.snapshot(),
+            "monitor": self.monitor_info(),
+            "scheduler": scheduler.get_status(),
+            "logs": log_mod.get_hub().recent(200),
+        }
+
+    # ---------- 历史统计 ----------
+    def _threshold_for(self, username: str) -> float:
+        cfg = self.get_cfg()
+        for u in cfg.get("users") or []:
+            if str(u.get("username") or "").strip() == username:
+                if u.get("thresholdYuan") is not None:
+                    return float(u["thresholdYuan"])
+                break
+        return float(cfg.get("thresholdYuan") or 10.0)
+
+    def get_history(self, username: str, range_key: str = "7d") -> dict[str, Any]:
+        uname = str(username or "").strip()
+        if not uname:
+            users = self.get_cfg().get("users") or []
+            uname = str(users[0].get("username") or "").strip() if users else ""
+        if not uname:
+            return {
+                "username": "",
+                "range": range_key,
+                "thresholdYuan": float(self.get_cfg().get("thresholdYuan") or 10.0),
+                "points": [],
+                "recharges": [],
+                "daily": [],
+                "summary": {
+                    "currentBalance": None,
+                    "currentKwh": None,
+                    "lastCheckAt": 0,
+                    "room": None,
+                    "meter": None,
+                    "avgDailyYuan": None,
+                    "avgDailyKwh": None,
+                    "estimatedDaysLeft": None,
+                    "daysToThreshold": None,
+                    "totalPoints": 0,
+                    "rechargeCount": 0,
+                },
+            }
+        return self.history_store.analyze(
+            username=uname,
+            threshold_yuan=self._threshold_for(uname),
+            range_key=range_key,
+        )
+
+    def export_history_csv(self, username: str, range_key: str = "all") -> tuple[str, str]:
+        uname = str(username or "").strip()
+        if not uname:
+            raise ValueError("请先选择要导出的用户")
+        csv_text = self.history_store.export_csv(uname, range_key=range_key)
+        safe_name = "".join(ch for ch in uname if ch.isalnum() or ch in ("-", "_")) or "user"
+        filename = f"uestc-energy-{safe_name}-{range_key}.csv"
+        return filename, csv_text
+
+    # ---------- 设置 ----------
+    def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            interval = max(1.0, float(payload.get("intervalMinutes", 30)))
+            threshold = float(payload.get("thresholdYuan", 10))
+            repeat_hours = max(0.0, float(payload.get("repeatNotifyHours", 12)))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("间隔、阈值与重复提醒间隔必须是数字") from exc
+        tags = split_tags(payload.get("channelTags"))
+        with self._cfg_lock:
+            self._cfg["intervalMinutes"] = interval
+            self._cfg["thresholdYuan"] = threshold
+            self._cfg["repeatNotifyHours"] = repeat_hours
+            self._cfg["channelTags"] = tags
+            config.save(self._cfg)
+            masked = config.mask_config(self._cfg)
+        self.log(f"配置已保存到 {config.config_path()}")
+        self.event_hub.publish("config", masked)
+        return masked
+
+    # ---------- 用户 ----------
+    def add_user(self, payload: dict[str, Any]) -> dict[str, Any]:
+        username = str(payload.get("username") or "").strip()
+        if not username:
+            raise ValueError("学号不能为空")
+        user: dict[str, Any] = {
+            "name": str(payload.get("name") or username).strip(),
+            "username": username,
+            "password": str(payload.get("password") or ""),
+            "enabled": bool(payload.get("enabled", True)),
+        }
+        if payload.get("thresholdYuan") not in (None, ""):
+            user["thresholdYuan"] = float(payload["thresholdYuan"])
+        tags = split_tags(payload.get("channelTags"))
+        if tags:
+            user["channelTags"] = tags
+        fp = str(payload.get("fingerprint") or "").strip()
+        if fp:
+            user["fingerprint"] = fp
+        with self._cfg_lock:
+            self._cfg.setdefault("users", []).append(user)
+            config.save(self._cfg)
+            masked = config.mask_config(self._cfg)
+        self.log(f"已添加用户：{username}")
+        self.event_hub.publish("config", masked)
+        return masked
+
+    def update_user(self, index: int, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._cfg_lock:
+            users = self._cfg.get("users") or []
+            if index < 0 or index >= len(users):
+                raise IndexError("用户不存在")
+            existing = users[index]
+            username = str(payload.get("username") or existing.get("username") or "").strip()
+            if not username:
+                raise ValueError("学号不能为空")
+            new_pwd = str(payload.get("password") or "")
+            password = new_pwd if new_pwd else str(existing.get("password") or "")
+            updated: dict[str, Any] = {
+                "name": str(payload.get("name") or username).strip(),
+                "username": username,
+                "password": password,
+                "enabled": bool(payload.get("enabled", existing.get("enabled", True))),
+            }
+            if payload.get("thresholdYuan") not in (None, ""):
+                updated["thresholdYuan"] = float(payload["thresholdYuan"])
+            tags = split_tags(payload.get("channelTags"))
+            if tags:
+                updated["channelTags"] = tags
+            fp = str(payload.get("fingerprint") or "").strip()
+            if fp:
+                updated["fingerprint"] = fp
+            users[index] = updated
+            config.save(self._cfg)
+            masked = config.mask_config(self._cfg)
+        self.log(f"已更新用户：{username}")
+        self.event_hub.publish("config", masked)
+        return masked
+
+    def delete_user(self, index: int) -> dict[str, Any]:
+        with self._cfg_lock:
+            users = self._cfg.get("users") or []
+            if index < 0 or index >= len(users):
+                raise IndexError("用户不存在")
+            removed = users.pop(index)
+            config.save(self._cfg)
+            masked = config.mask_config(self._cfg)
+        username = str(removed.get("username") or "")
+        self._pending_mfa.pop(username, None)
+        self.log(f"已删除用户：{username}")
+        self.event_hub.publish("config", masked)
+        return masked
+
+    # ---------- 二次认证 ----------
+    def _get_user(self, index: int) -> dict[str, Any]:
+        with self._cfg_lock:
+            users = self._cfg.get("users") or []
+            if index < 0 or index >= len(users):
+                raise IndexError("用户不存在")
+            return copy.deepcopy(users[index])
+
+    def mfa_start(self, index: int) -> dict[str, Any]:
+        user = self._get_user(index)
+        username = str(user.get("username") or "")
+        client = Client(user, self.state_store.data, self.log)
+        self.log(f"正在登录 {username}")
+        try:
+            client.start_login()
+        except UserNeedsMFA as exc:
+            self._pending_mfa[username] = client
+            return {
+                "needsMfa": True,
+                "kind": exc.kind,
+                "service": str(exc.ctx.get("service") or ""),
+                "message": f"本次登录需要二次认证（{exc.kind}）",
+            }
+        self._pending_mfa.pop(username, None)
+        with self.state_store.lock:
+            rec = self.state_store.data.setdefault("users", {}).setdefault(username, {})
+            rec["needsMfa"] = False
+            rec["error"] = ""
+        self.state_store.save()
+        self.event_hub.publish("state", self.state_store.snapshot())
+        return {"needsMfa": False, "message": "登录成功，会话已保存"}
+
+    def mfa_send_code(self, index: int, kind: str = "phone") -> dict[str, Any]:
+        user = self._get_user(index)
+        username = str(user.get("username") or "")
+        client = self._pending_mfa.get(username)
+        if not client:
+            raise ValueError("尚未发起登录，请先点击「发起登录」")
+        info = client.send_code(kind)
+        if isinstance(info, dict) and info.get("res") != "success":
+            raise ValueError(str(info.get("returnMessage") or info))
+        self.log(f"[{username}] 已发送验证码（{kind}）")
+        return {"ok": True, "message": "验证码已发送，请查看手机/邮箱"}
+
+    def mfa_submit(self, index: int, code: str, trust: bool = True) -> dict[str, Any]:
+        user = self._get_user(index)
+        username = str(user.get("username") or "")
+        client = self._pending_mfa.get(username)
+        if not client:
+            raise ValueError("尚未发起登录，请重新开始认证")
+        if not str(code or "").strip():
+            raise ValueError("验证码不能为空")
+        client.finish_login(str(code).strip(), trust=bool(trust))
+        self._pending_mfa.pop(username, None)
+        with self.state_store.lock:
+            rec = self.state_store.data.setdefault("users", {}).setdefault(username, {})
+            rec["needsMfa"] = False
+            rec["error"] = ""
+        self.state_store.save()
+        self.event_hub.publish("state", self.state_store.snapshot())
+        return {"ok": True, "message": "二次认证通过，会话已保存"}
+
+    # ---------- 浏览器手动登录 ----------
+    def start_browser_login(self, index: int) -> dict[str, Any]:
+        user = self._get_user(index)
+        username = str(user.get("username") or "")
+        browser_path = browser_login.find_browser()
+        if not browser_path:
+            raise ValueError("未检测到本机 Edge 或 Chrome 浏览器")
+
+        with self._browser_login_lock:
+            if self._browser_login_cancel and not self._browser_login_cancel.is_set():
+                raise ValueError("已有浏览器登录窗口正在进行中，请先完成或关闭它")
+            cancel_event = threading.Event()
+            self._browser_login_cancel = cancel_event
+
+        def _work() -> None:
+            try:
+                result = browser_login.login_via_browser(
+                    timeout=180.0,
+                    log=self.log,
+                    cancel_event=cancel_event,
+                )
+                client = Client(user, self.state_store.data, self.log)
+                with self.state_store.lock:
+                    client.import_cookies(result["cookies"])
+                    rec = self.state_store.data.setdefault("users", {}).setdefault(username, {})
+                    rec["needsMfa"] = False
+                    rec["error"] = ""
+                self.state_store.save()
+
+                fp = result.get("fingerprint") or ""
+                if fp:
+                    with self._cfg_lock:
+                        users = self._cfg.get("users") or []
+                        if 0 <= index < len(users) and users[index].get("username") == username:
+                            users[index]["fingerprint"] = fp
+                            config.save(self._cfg)
+                            masked = config.mask_config(self._cfg)
+                            self.event_hub.publish("config", masked)
+                    self.log(f"[{username}] 已自动保存浏览器指纹，后续可免短信")
+
+                monitor_mod.check_user(
+                    self.get_cfg(),
+                    self.state_store,
+                    self._get_user(index),
+                    self.log,
+                    history=self.history_store,
+                )
+                self.state_store.save()
+                self.event_hub.publish("state", self.state_store.snapshot())
+                self.event_hub.publish(
+                    "browser_login",
+                    {"ok": True, "username": username, "message": "浏览器登录成功，已自动获取凭证并查询电费"},
+                )
+            except Exception as exc:
+                self.log(f"[{username}] 浏览器登录未完成：{exc}")
+                self.event_hub.publish("browser_login", {"ok": False, "username": username, "message": str(exc)})
+            finally:
+                with self._browser_login_lock:
+                    if self._browser_login_cancel is cancel_event:
+                        self._browser_login_cancel = None
+
+        threading.Thread(target=_work, daemon=True, name="browser-login").start()
+        return {"ok": True, "message": "已启动浏览器，请在弹出的窗口中手动完成登录与验证码"}
+
+    def cancel_browser_login(self) -> dict[str, Any]:
+        with self._browser_login_lock:
+            if self._browser_login_cancel:
+                self._browser_login_cancel.set()
+        return {"ok": True}
+
+    # ---------- 通知渠道 ----------
+    def add_channel(self, payload: dict[str, Any]) -> dict[str, Any]:
+        tag = str(payload.get("tag") or "").strip()
+        if not tag:
+            raise ValueError("渠道标签不能为空")
+        ch_type = str(payload.get("type") or "serverchan").strip()
+        channel: dict[str, Any] = {
+            "tag": tag,
+            "type": ch_type,
+            "enabled": bool(payload.get("enabled", True)),
+        }
+        if ch_type == "serverchan":
+            channel["sendKey"] = str(payload.get("sendKey") or "").strip()
+        else:
+            channel["smtpHost"] = str(payload.get("smtpHost") or "smtp.qq.com").strip()
+            channel["smtpPort"] = int(payload.get("smtpPort") or 465)
+            channel["username"] = str(payload.get("username") or "").strip()
+            channel["authCode"] = str(payload.get("authCode") or "").strip()
+            channel["to"] = str(payload.get("to") or "").strip()
+        with self._cfg_lock:
+            self._cfg.setdefault("channels", []).append(channel)
+            config.save(self._cfg)
+            masked = config.mask_config(self._cfg)
+        self.log(f"已添加通知渠道：{tag}（{ch_type}）")
+        self.event_hub.publish("config", masked)
+        return masked
+
+    def update_channel(self, index: int, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._cfg_lock:
+            channels = self._cfg.get("channels") or []
+            if index < 0 or index >= len(channels):
+                raise IndexError("渠道不存在")
+            existing = channels[index]
+            tag = str(payload.get("tag") or existing.get("tag") or "").strip()
+            if not tag:
+                raise ValueError("渠道标签不能为空")
+            ch_type = str(payload.get("type") or existing.get("type") or "serverchan").strip()
+            updated: dict[str, Any] = {
+                "tag": tag,
+                "type": ch_type,
+                "enabled": bool(payload.get("enabled", existing.get("enabled", True))),
+            }
+            if ch_type == "serverchan":
+                new_key = str(payload.get("sendKey") or "").strip()
+                updated["sendKey"] = new_key if new_key else str(existing.get("sendKey") or "")
+            else:
+                updated["smtpHost"] = str(payload.get("smtpHost") or existing.get("smtpHost") or "smtp.qq.com").strip()
+                updated["smtpPort"] = int(payload.get("smtpPort") or existing.get("smtpPort") or 465)
+                updated["username"] = str(payload.get("username") or "").strip()
+                new_auth = str(payload.get("authCode") or "").strip()
+                updated["authCode"] = new_auth if new_auth else str(existing.get("authCode") or "")
+                updated["to"] = str(payload.get("to") or "").strip()
+            channels[index] = updated
+            config.save(self._cfg)
+            masked = config.mask_config(self._cfg)
+        self.log(f"已更新通知渠道：{tag}")
+        self.event_hub.publish("config", masked)
+        return masked
+
+    def delete_channel(self, index: int) -> dict[str, Any]:
+        with self._cfg_lock:
+            channels = self._cfg.get("channels") or []
+            if index < 0 or index >= len(channels):
+                raise IndexError("渠道不存在")
+            removed = channels.pop(index)
+            config.save(self._cfg)
+            masked = config.mask_config(self._cfg)
+        self.log(f"已删除通知渠道：{removed.get('tag')}")
+        self.event_hub.publish("config", masked)
+        return masked
+
+    def test_channels(self) -> dict[str, Any]:
+        cfg = self.get_cfg()
+        channels = [ch for ch in cfg.get("channels") or [] if ch.get("enabled")]
+        if not channels:
+            raise ValueError("没有启用的通知渠道")
+
+        def _work() -> None:
+            for ch in channels:
+                ok, detail = notify.send(ch, "电费监控：渠道自检", "收到这条说明通知渠道可用。")
+                self.log(f"测试 {ch.get('tag')}：" + ("成功" if ok else f"失败 {detail}"))
+
+        threading.Thread(target=_work, daemon=True, name="test-notify").start()
+        return {"ok": True, "count": len(channels)}
+
+    # ---------- 监控 ----------
+    def _on_monitor_event(self, kind: str, payload: dict[str, Any]) -> None:
+        if kind == "state":
+            self.event_hub.publish("state", self.state_store.snapshot())
+        else:
+            self.event_hub.publish(kind, payload)
+
+    def check_now(self) -> dict[str, Any]:
+        def _work() -> None:
+            monitor_mod.check_all(self.get_cfg(), self.state_store, self.log, history=self.history_store)
+            self.state_store.save()
+            self.event_hub.publish("state", self.state_store.snapshot())
+
+        threading.Thread(target=_work, daemon=True, name="check-now").start()
+        return {"ok": True}
+
+    def start_monitor(self) -> dict[str, Any]:
+        with self._monitor_lock:
+            if self._monitor and self._monitor.is_alive():
+                return self.monitor_info()
+            cfg = self.get_cfg()
+            users = [u for u in cfg.get("users") or [] if u.get("enabled", True) and u.get("username")]
+            if not users:
+                raise ValueError("请先添加至少一个启用的用户")
+            mon = monitor_mod.Monitor(
+                cfg=self.get_cfg,
+                state=self.state_store,
+                log=self.log,
+                save_state=self.state_store.save,
+                on_event=self._on_monitor_event,
+                history=self.history_store,
+            )
+            self._monitor = mon
+            mon.start()
+        self.log(f"已开始监控，间隔 {cfg.get('intervalMinutes')} 分钟")
+        return {"running": True, "seconds": 0}
+
+    def stop_monitor(self, silent: bool = False) -> dict[str, Any]:
+        with self._monitor_lock:
+            mon = self._monitor
+            self._monitor = None
+        if mon:
+            mon.stop()
+        self.state_store.save()
+        if not silent:
+            self.log("已停止监控")
+        info = {"running": False, "seconds": 0}
+        self.event_hub.publish("monitor", info)
+        return info
+
+    # ---------- 系统定时任务 ----------
+    def enable_scheduler(self) -> dict[str, Any]:
+        interval = self.get_cfg().get("intervalMinutes", 30)
+        status = scheduler.enable(interval)
+        self.log(status.get("detail") or "已注册系统定时任务")
+        self.event_hub.publish("scheduler", status)
+        return status
+
+    def disable_scheduler(self) -> dict[str, Any]:
+        status = scheduler.disable()
+        self.log("已取消系统定时任务")
+        self.event_hub.publish("scheduler", status)
+        return status
+
+    # ---------- 系统操作 ----------
+    def open_dir(self) -> dict[str, Any]:
+        path = str(config.app_dir())
+        if sys.platform.startswith("win"):
+            os.startfile(path)  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path])
+        return {"ok": True, "path": path}
+
+    def clear_logs(self) -> dict[str, Any]:
+        log_mod.get_hub().clear()
+        return {"ok": True}
+
+    def request_quit(self) -> dict[str, Any]:
+        if self._on_quit:
+            threading.Timer(0.15, self._on_quit).start()
+        return {"ok": True}
+
+
+def _load_index_html() -> str:
+    return (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+
+
+def _snapshot_static_dir() -> dict[str, int]:
+    snap: dict[str, int] = {}
+    if STATIC_DIR.exists():
+        for path in STATIC_DIR.rglob("*"):
+            try:
+                if path.is_file():
+                    snap[str(path)] = path.stat().st_mtime_ns
+            except OSError:
+                continue
+    return snap
+
+
+class WebServer:
+    """本地 ThreadingHTTPServer 包装器（仅绑定 127.0.0.1 + 会话 Token 校验）。"""
+
+    def __init__(
+        self,
+        runtime: AppRuntime,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        token: str | None = None,
+        dev_mode: bool = False,
+    ) -> None:
+        self.runtime = runtime
+        self.host = host
+        self.token = token or os.environ.get("UESTC_DEV_TOKEN") or secrets.token_urlsafe(24)
+        self.dev_mode = bool(dev_mode or os.environ.get("UESTC_DEV_MODE") == "1")
+        self.boot_id = secrets.token_hex(6)
+        self._html_template = _load_index_html()
+        self._httpd = self._create_server(host, port)
+        self.port: int = int(self._httpd.server_address[1])
+        self._thread: threading.Thread | None = None
+        self._watch_stop = threading.Event()
+        self._watch_thread: threading.Thread | None = None
+
+    @property
+    def url(self) -> str:
+        return f"http://{self.host}:{self.port}/?token={self.token}"
+
+    def _current_html(self) -> str:
+        if self.dev_mode:
+            return _load_index_html()
+        return self._html_template
+
+    def _watch_frontend(self) -> None:
+        last_snap = _snapshot_static_dir()
+        while not self._watch_stop.wait(timeout=0.3):
+            snap = _snapshot_static_dir()
+            if snap != last_snap:
+                last_snap = snap
+                self.runtime.event_hub.publish("reload", {"dir": "static"})
+
+    def _create_server(self, host: str, port: int) -> ThreadingHTTPServer:
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _valid_host(self) -> bool:
+                host_header = (self.headers.get("Host") or "").split(":")[0].lower()
+                return host_header in ("127.0.0.1", "localhost", "")
+
+            def _valid_token(self, query: dict[str, list[str]]) -> bool:
+                provided = self.headers.get("X-Session-Token") or (query.get("token") or [""])[0]
+                return bool(provided) and secrets.compare_digest(provided, parent.token)
+
+            def _send_bytes(self, raw: bytes, content_type: str, status: int = HTTPStatus.OK, extra_headers: dict[str, str] | None = None) -> None:
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                if extra_headers:
+                    for k, v in extra_headers.items():
+                        self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _send_json(self, data: Any, status: int = HTTPStatus.OK) -> None:
+                raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(raw, "application/json; charset=utf-8", status=status)
+
+            def _read_json(self) -> dict[str, Any]:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length <= 0:
+                    return {}
+                raw = self.rfile.read(min(length, 1_048_576))
+                data = json.loads(raw.decode("utf-8"))
+                return data if isinstance(data, dict) else {}
+
+            def _serve_static(self, rel_path: str) -> None:
+                base = STATIC_DIR.resolve()
+                target = (base / rel_path.lstrip("/")).resolve()
+                if base not in target.parents or not target.is_file():
+                    self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+                    return
+                mime = STATIC_MIME.get(target.suffix.lower(), "application/octet-stream")
+                self._send_bytes(target.read_bytes(), mime)
+
+            def _handle_sse(self) -> None:
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+
+                sub = parent.runtime.event_hub.subscribe()
+                try:
+                    hello = json.dumps({"bootId": parent.boot_id, "dev": parent.dev_mode})
+                    self.wfile.write(f"event: hello\ndata: {hello}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    while True:
+                        try:
+                            event_type, payload = sub.get(timeout=15.0)
+                        except queue.Empty:
+                            self.wfile.write(b": ping\n\n")
+                            self.wfile.flush()
+                            continue
+                        if event_type == "__close__":
+                            break
+                        body = json.dumps(payload, ensure_ascii=False)
+                        chunk = f"event: {event_type}\ndata: {body}\n\n".encode("utf-8")
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+                finally:
+                    parent.runtime.event_hub.unsubscribe(sub)
+
+            def _dispatch(self, method: str) -> None:
+                if not self._valid_host():
+                    self._send_json({"error": "Forbidden host"}, HTTPStatus.FORBIDDEN)
+                    return
+
+                parsed = urlparse(self.path)
+                path = parsed.path
+                query = parse_qs(parsed.query)
+
+                if method == "GET" and path.startswith("/static/"):
+                    self._serve_static(path[len("/static/"):])
+                    return
+
+                if method == "GET" and path in ("/", "/index.html"):
+                    if not self._valid_token(query):
+                        msg = (
+                            "<!doctype html><meta charset='utf-8'>"
+                            "<body style='font-family:sans-serif;padding:40px'>"
+                            "<h3>访问受限</h3><p>请通过系统托盘图标「打开面板」或终端输出链接访问。</p></body>"
+                        ).encode("utf-8")
+                        self._send_bytes(msg, "text/html; charset=utf-8", status=HTTPStatus.FORBIDDEN)
+                        return
+                    html = parent._current_html().replace("__SESSION_TOKEN__", parent.token).encode("utf-8")
+                    self._send_bytes(html, "text/html; charset=utf-8")
+                    return
+
+                if not path.startswith("/api/"):
+                    self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+                    return
+
+                if not self._valid_token(query):
+                    self._send_json({"error": "Unauthorized"}, HTTPStatus.FORBIDDEN)
+                    return
+
+                if method == "GET" and path == "/api/events":
+                    self._handle_sse()
+                    return
+
+                rt = parent.runtime
+                try:
+                    if method == "GET" and path == "/api/bootstrap":
+                        self._send_json(rt.bootstrap())
+                        return
+
+                    if method == "GET" and path == "/api/history":
+                        uname = (query.get("username") or [""])[0]
+                        rng = (query.get("range") or ["7d"])[0]
+                        self._send_json(rt.get_history(uname, rng))
+                        return
+
+                    if method == "GET" and path == "/api/history/export":
+                        uname = (query.get("username") or [""])[0]
+                        rng = (query.get("range") or ["all"])[0]
+                        filename, csv_text = rt.export_history_csv(uname, rng)
+                        self._send_bytes(
+                            csv_text.encode("utf-8"),
+                            "text/csv; charset=utf-8",
+                            extra_headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+                        )
+                        return
+
+                    body = self._read_json() if method in ("POST", "PUT") else {}
+
+                    if method == "PUT" and path == "/api/settings":
+                        self._send_json({"config": rt.update_settings(body)})
+                    elif method == "POST" and path == "/api/users":
+                        self._send_json({"config": rt.add_user(body)})
+                    elif path.startswith("/api/users/"):
+                        parts = [p for p in path.split("/") if p]
+                        idx = int(parts[2])
+                        if len(parts) == 3 and method == "PUT":
+                            self._send_json({"config": rt.update_user(idx, body)})
+                        elif len(parts) == 3 and method == "DELETE":
+                            self._send_json({"config": rt.delete_user(idx)})
+                        elif len(parts) == 4 and parts[3] == "browser-login" and method == "POST":
+                            self._send_json(rt.start_browser_login(idx))
+                        elif len(parts) == 5 and parts[3] == "browser-login" and parts[4] == "cancel" and method == "POST":
+                            self._send_json(rt.cancel_browser_login())
+                        elif len(parts) == 5 and parts[3] == "mfa" and method == "POST":
+                            action = parts[4]
+                            if action == "start":
+                                self._send_json(rt.mfa_start(idx))
+                            elif action == "send-code":
+                                self._send_json(rt.mfa_send_code(idx, str(body.get("kind") or "phone")))
+                            elif action == "submit":
+                                self._send_json(rt.mfa_submit(idx, str(body.get("code") or ""), bool(body.get("trust", True))))
+                            else:
+                                self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+                        else:
+                            self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+                    elif method == "POST" and path == "/api/channels":
+                        self._send_json({"config": rt.add_channel(body)})
+                    elif method == "POST" and path == "/api/channels/test":
+                        self._send_json(rt.test_channels())
+                    elif path.startswith("/api/channels/"):
+                        parts = [p for p in path.split("/") if p]
+                        idx = int(parts[2])
+                        if len(parts) == 3 and method == "PUT":
+                            self._send_json({"config": rt.update_channel(idx, body)})
+                        elif len(parts) == 3 and method == "DELETE":
+                            self._send_json({"config": rt.delete_channel(idx)})
+                        else:
+                            self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+                    elif method == "POST" and path == "/api/monitor/check-now":
+                        self._send_json(rt.check_now())
+                    elif method == "POST" and path == "/api/monitor/start":
+                        self._send_json(rt.start_monitor())
+                    elif method == "POST" and path == "/api/monitor/stop":
+                        self._send_json(rt.stop_monitor())
+                    elif method == "POST" and path == "/api/scheduler/enable":
+                        self._send_json(rt.enable_scheduler())
+                    elif method == "POST" and path == "/api/scheduler/disable":
+                        self._send_json(rt.disable_scheduler())
+                    elif method == "POST" and path == "/api/logs/clear":
+                        self._send_json(rt.clear_logs())
+                    elif method == "POST" and path == "/api/app/open-dir":
+                        self._send_json(rt.open_dir())
+                    elif method == "POST" and path == "/api/app/quit":
+                        self._send_json(rt.request_quit())
+                    else:
+                        self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+                except (ValueError, IndexError) as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+
+            def do_GET(self) -> None:
+                self._dispatch("GET")
+
+            def do_POST(self) -> None:
+                self._dispatch("POST")
+
+            def do_PUT(self) -> None:
+                self._dispatch("PUT")
+
+            def do_DELETE(self) -> None:
+                self._dispatch("DELETE")
+
+        server = ThreadingHTTPServer((host, port), Handler)
+        server.daemon_threads = True
+        return server
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True, name="web-server")
+        self._thread.start()
+        if self.dev_mode:
+            self._watch_stop.clear()
+            self._watch_thread = threading.Thread(target=self._watch_frontend, daemon=True, name="web-hot-reload")
+            self._watch_thread.start()
+
+    def stop(self) -> None:
+        self._watch_stop.set()
+        self.runtime.event_hub.close()
+        try:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+        except Exception:
+            pass

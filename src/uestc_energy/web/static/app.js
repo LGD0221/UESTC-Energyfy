@@ -1,0 +1,560 @@
+const TOKEN = window.__APP_TOKEN__ || "";
+const state = {
+  config: null,
+  runtimeState: null,
+  monitor: { running: false, seconds: 0 },
+  scheduler: null,
+  history: null,
+  selectedUser: "",
+  historyRange: "7d",
+  chartMode: "balance",
+};
+
+let editUserIdx = null;
+let editChannelIdx = null;
+let mfaUserIdx = null;
+
+// ---------- 主题 ----------
+function applyTheme(theme) {
+  document.documentElement.setAttribute("data-theme", theme);
+  localStorage.setItem("uestc_theme", theme);
+}
+const savedTheme =
+  localStorage.getItem("uestc_theme") ||
+  (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+applyTheme(savedTheme);
+document.getElementById("btnTheme").onclick = () => {
+  applyTheme(document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark");
+};
+
+function toast(msg) {
+  const el = document.createElement("div");
+  el.className = "toast";
+  el.textContent = msg;
+  document.getElementById("toastWrap").appendChild(el);
+  setTimeout(() => el.remove(), 3200);
+}
+
+async function api(path, method = "GET", body = null) {
+  const opts = { method, headers: { "X-Session-Token": TOKEN } };
+  if (body !== null) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const resp = await fetch(path, opts);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.error || "HTTP " + resp.status);
+  return data;
+}
+
+function escapeHtml(s) {
+  return String(s ?? "").replace(/[&<>"']/g, m => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]
+  ));
+}
+
+function fmtCountdown(sec) {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `下次检查还有 ${m} 分 ${s} 秒`;
+}
+
+// ---------- 渲染：监控 / 定时任务 / 设置 ----------
+function renderMonitor() {
+  const badge = document.getElementById("monitorBadge");
+  const text = document.getElementById("countdownText");
+  const btnStart = document.getElementById("btnStart");
+  if (state.monitor.running) {
+    badge.className = "badge badge-ok";
+    badge.textContent = "监控中";
+    text.textContent = state.monitor.seconds > 0 ? fmtCountdown(state.monitor.seconds) : "正在执行本轮检查…";
+    btnStart.disabled = true;
+  } else {
+    badge.className = "badge badge-idle";
+    badge.textContent = "未运行";
+    text.textContent = "未启动后台倒计时（可随时手动检查或启用系统定时任务）";
+    btnStart.disabled = false;
+  }
+}
+
+function renderScheduler() {
+  const s = state.scheduler || {};
+  const badge = document.getElementById("schedBadge");
+  const detail = document.getElementById("schedDetail");
+  const cmd = document.getElementById("schedCmd");
+  const btnOn = document.getElementById("btnSchedEnable");
+  const btnOff = document.getElementById("btnSchedDisable");
+  if (!s.supported) {
+    badge.className = "badge badge-idle";
+    badge.textContent = "不可用";
+    detail.textContent = s.detail || "当前平台不支持";
+    btnOn.disabled = true;
+    btnOff.disabled = true;
+    cmd.style.display = "none";
+    return;
+  }
+  btnOn.disabled = false;
+  btnOff.disabled = !s.enabled;
+  badge.className = s.enabled ? "badge badge-ok" : "badge badge-idle";
+  badge.textContent = s.enabled ? "已启用" : "未启用";
+  detail.textContent = s.detail || "";
+  if (s.command) {
+    cmd.style.display = "block";
+    cmd.textContent = s.command;
+  }
+}
+
+function renderSettings() {
+  const c = state.config;
+  if (!c) return;
+  document.getElementById("setInterval").value = c.intervalMinutes;
+  document.getElementById("setThreshold").value = c.thresholdYuan;
+  document.getElementById("setRepeat").value = c.repeatNotifyHours;
+  document.getElementById("setTags").value = (c.channelTags || []).join(", ");
+}
+
+// ---------- 渲染：历史趋势与 KPI ----------
+function syncHistoryUserSelect() {
+  const select = document.getElementById("historyUserSelect");
+  const users = (state.config && state.config.users) || [];
+  if (!users.length) {
+    state.selectedUser = "";
+    select.innerHTML = '<option value="">无用户</option>';
+    return;
+  }
+  if (!users.some(u => u.username === state.selectedUser)) {
+    state.selectedUser = users[0].username;
+  }
+  select.innerHTML = users
+    .map(u => `<option value="${escapeHtml(u.username)}">${escapeHtml(u.name)} (${escapeHtml(u.username)})</option>`)
+    .join("");
+  select.value = state.selectedUser;
+}
+
+function renderAnalytics() {
+  const data = state.history;
+  const s = (data && data.summary) || {};
+  document.getElementById("kpiBalance").textContent =
+    s.currentBalance != null ? `${Number(s.currentBalance).toFixed(2)} 元` : "-";
+  document.getElementById("kpiBalanceSub").textContent =
+    s.currentKwh != null ? `剩余电量 ${Number(s.currentKwh).toFixed(2)} 度` : "暂无电量读数";
+
+  document.getElementById("kpiDaily").textContent =
+    s.avgDailyYuan != null ? `${Number(s.avgDailyYuan).toFixed(2)} 元/天` : "-";
+  document.getElementById("kpiDailySub").textContent =
+    s.avgDailyKwh != null ? `约 ${Number(s.avgDailyKwh).toFixed(2)} 度/天（近 7 日）` : "需更多跨度数据估算";
+
+  document.getElementById("kpiDaysLeft").textContent =
+    s.estimatedDaysLeft != null ? `约 ${s.estimatedDaysLeft} 天` : "-";
+  document.getElementById("kpiDaysLeftSub").textContent =
+    s.rechargeCount ? `所选时段含 ${s.rechargeCount} 次充值（已自动剔除）` : "按近 7 日日均消耗估算";
+
+  document.getElementById("kpiDaysThreshold").textContent =
+    s.daysToThreshold != null ? (s.daysToThreshold <= 0 ? "已低于阈值" : `约 ${s.daysToThreshold} 天`) : "-";
+  document.getElementById("kpiDaysThresholdSub").textContent =
+    data ? `当前告警阈值 ${Number(data.thresholdYuan).toFixed(1)} 元` : "";
+
+  document.getElementById("trendTitle").textContent =
+    state.chartMode === "kwh" ? "剩余电量趋势（度）" : "剩余金额趋势（元）";
+  document.getElementById("dailyTitle").textContent =
+    state.chartMode === "kwh" ? "每日耗电量（度）" : "每日消费金额（元）";
+
+  window.UestcCharts.renderTrendChart(document.getElementById("trendChart"), data, state.chartMode);
+  window.UestcCharts.renderDailyChart(document.getElementById("dailyChart"), data && data.daily, state.chartMode);
+}
+
+async function refreshHistory() {
+  syncHistoryUserSelect();
+  if (!state.selectedUser) {
+    state.history = null;
+    renderAnalytics();
+    return;
+  }
+  try {
+    state.history = await api(
+      `/api/history?username=${encodeURIComponent(state.selectedUser)}&range=${encodeURIComponent(state.historyRange)}`
+    );
+    renderAnalytics();
+  } catch (err) {
+    toast("加载历史趋势失败：" + err.message);
+  }
+}
+
+// ---------- 渲染：用户与渠道表格 ----------
+function renderUsers() {
+  const tbody = document.getElementById("userBody");
+  const users = (state.config && state.config.users) || [];
+  const records = (state.runtimeState && state.runtimeState.users) || {};
+  if (!users.length) {
+    tbody.innerHTML = '<tr><td colspan="6" class="empty">还没有配置用户，点击右上角「+ 添加用户」开始</td></tr>';
+    return;
+  }
+  tbody.innerHTML = users
+    .map((u, idx) => {
+      const r = records[u.username] || {};
+      const threshold = u.thresholdYuan != null ? u.thresholdYuan : state.config.thresholdYuan;
+      let statusHtml = '<span class="badge badge-idle">未检查</span>';
+      if (r.needsMfa) {
+        statusHtml = '<span class="badge badge-warn">需要短信认证</span>';
+      } else if (r.error) {
+        statusHtml = `<span class="badge badge-err" title="${escapeHtml(r.error)}">错误：${escapeHtml(r.error.slice(0, 32))}</span>`;
+      } else if (r.balance != null) {
+        const low = Number(r.balance) < Number(threshold);
+        const kwh = r.kwh != null ? ` · ${Number(r.kwh).toFixed(2)} 度` : "";
+        statusHtml = `<span class="badge ${low ? "badge-warn" : "badge-ok"}">${Number(r.balance).toFixed(2)} 元${kwh}</span>`;
+      }
+      const room = r.room ? `${escapeHtml(r.room)}${r.meter ? " / " + escapeHtml(r.meter) : ""}` : "-";
+      return `<tr>
+        <td>${escapeHtml(u.name)}${u.enabled === false ? ' <span class="muted">(停用)</span>' : ""}</td>
+        <td>${escapeHtml(u.username)}</td>
+        <td class="muted">${room}</td>
+        <td>${escapeHtml(threshold)} 元</td>
+        <td>${statusHtml}</td>
+        <td><div class="actions-cell">
+          <button class="btn-sm btn-primary" onclick="startBrowserLogin(${idx})" title="弹出浏览器手动登录并过验证码，自动捕获会话凭证">浏览器登录</button>
+          <button class="btn-sm" onclick="openMfa(${idx})">短信认证</button>
+          <button class="btn-sm" onclick="openUserModal(${idx})">编辑</button>
+          <button class="btn-sm btn-danger" onclick="deleteUser(${idx})">删除</button>
+        </div></td>
+      </tr>`;
+    })
+    .join("");
+}
+
+function renderChannels() {
+  const tbody = document.getElementById("channelBody");
+  const channels = (state.config && state.config.channels) || [];
+  if (!channels.length) {
+    tbody.innerHTML = '<tr><td colspan="5" class="empty">还没有通知渠道</td></tr>';
+    return;
+  }
+  tbody.innerHTML = channels
+    .map(
+      (ch, idx) => `<tr>
+        <td>${escapeHtml(ch.tag)}</td>
+        <td>${escapeHtml(ch.type)}</td>
+        <td><span class="badge ${ch.enabled ? "badge-ok" : "badge-idle"}">${ch.enabled ? "已启用" : "已停用"}</span></td>
+        <td class="muted">${escapeHtml(ch.targetPreview || "未填写")}</td>
+        <td><div class="actions-cell">
+          <button class="btn-sm" onclick="openChannelModal(${idx})">编辑</button>
+          <button class="btn-sm btn-danger" onclick="deleteChannel(${idx})">删除</button>
+        </div></td>
+      </tr>`
+    )
+    .join("");
+}
+
+function appendLog(line) {
+  const box = document.getElementById("logBox");
+  box.textContent += (box.textContent ? "\n" : "") + line;
+  box.scrollTop = box.scrollHeight;
+}
+
+// ---------- 交互：用户 CRUD ----------
+window.openUserModal = function (idx = null) {
+  editUserIdx = idx;
+  const modal = document.getElementById("userModal");
+  document.getElementById("userModalTitle").textContent = idx === null ? "添加用户" : "编辑用户";
+  const u = idx !== null ? state.config.users[idx] : {};
+  document.getElementById("uName").value = u.name || "";
+  document.getElementById("uUsername").value = u.username || "";
+  document.getElementById("uPassword").value = "";
+  document.getElementById("uThreshold").value = u.thresholdYuan != null ? u.thresholdYuan : "";
+  document.getElementById("uTags").value = (u.channelTags || []).join(", ");
+  document.getElementById("uFingerprint").value = u.fingerprint || "";
+  document.getElementById("uEnabled").checked = u.enabled !== false;
+  modal.showModal();
+};
+
+document.getElementById("btnAddUser").onclick = () => openUserModal(null);
+document.getElementById("btnSaveUser").onclick = async () => {
+  const payload = {
+    name: document.getElementById("uName").value.trim(),
+    username: document.getElementById("uUsername").value.trim(),
+    password: document.getElementById("uPassword").value,
+    thresholdYuan: document.getElementById("uThreshold").value.trim(),
+    channelTags: document.getElementById("uTags").value.trim(),
+    fingerprint: document.getElementById("uFingerprint").value.trim(),
+    enabled: document.getElementById("uEnabled").checked,
+  };
+  try {
+    const res =
+      editUserIdx === null
+        ? await api("/api/users", "POST", payload)
+        : await api(`/api/users/${editUserIdx}`, "PUT", payload);
+    state.config = res.config;
+    renderUsers();
+    refreshHistory();
+    document.getElementById("userModal").close();
+    toast("用户已保存");
+  } catch (err) {
+    toast(err.message);
+  }
+};
+
+window.deleteUser = async function (idx) {
+  if (!confirm("确定删除该用户？")) return;
+  try {
+    const res = await api(`/api/users/${idx}`, "DELETE");
+    state.config = res.config;
+    renderUsers();
+    refreshHistory();
+    toast("已删除用户");
+  } catch (err) {
+    toast(err.message);
+  }
+};
+
+// ---------- 交互：渠道 CRUD ----------
+function toggleChannelTypeFields() {
+  const isEmail = document.getElementById("cType").value === "email";
+  document.getElementById("cServerChanFields").style.display = isEmail ? "none" : "flex";
+  document.getElementById("cEmailFields").style.display = isEmail ? "flex" : "none";
+}
+document.getElementById("cType").onchange = toggleChannelTypeFields;
+
+window.openChannelModal = function (idx = null) {
+  editChannelIdx = idx;
+  const modal = document.getElementById("channelModal");
+  document.getElementById("channelModalTitle").textContent = idx === null ? "添加通知渠道" : "编辑通知渠道";
+  const ch = idx !== null ? state.config.channels[idx] : { type: "serverchan", enabled: true };
+  document.getElementById("cTag").value = ch.tag || "";
+  document.getElementById("cType").value = ch.type || "serverchan";
+  document.getElementById("cSendKey").value = "";
+  document.getElementById("cUsername").value = ch.username || "";
+  document.getElementById("cAuthCode").value = "";
+  document.getElementById("cTo").value = ch.to || "";
+  document.getElementById("cHost").value = ch.smtpHost || "smtp.qq.com";
+  document.getElementById("cPort").value = ch.smtpPort || 465;
+  document.getElementById("cEnabled").checked = ch.enabled !== false;
+  toggleChannelTypeFields();
+  modal.showModal();
+};
+
+document.getElementById("btnAddChannel").onclick = () => openChannelModal(null);
+document.getElementById("btnSaveChannel").onclick = async () => {
+  const payload = {
+    tag: document.getElementById("cTag").value.trim(),
+    type: document.getElementById("cType").value,
+    sendKey: document.getElementById("cSendKey").value.trim(),
+    username: document.getElementById("cUsername").value.trim(),
+    authCode: document.getElementById("cAuthCode").value.trim(),
+    to: document.getElementById("cTo").value.trim(),
+    smtpHost: document.getElementById("cHost").value.trim(),
+    smtpPort: document.getElementById("cPort").value.trim(),
+    enabled: document.getElementById("cEnabled").checked,
+  };
+  try {
+    const res =
+      editChannelIdx === null
+        ? await api("/api/channels", "POST", payload)
+        : await api(`/api/channels/${editChannelIdx}`, "PUT", payload);
+    state.config = res.config;
+    renderChannels();
+    document.getElementById("channelModal").close();
+    toast("渠道已保存");
+  } catch (err) {
+    toast(err.message);
+  }
+};
+
+window.deleteChannel = async function (idx) {
+  if (!confirm("确定删除该通知渠道？")) return;
+  try {
+    const res = await api(`/api/channels/${idx}`, "DELETE");
+    state.config = res.config;
+    renderChannels();
+    toast("已删除渠道");
+  } catch (err) {
+    toast(err.message);
+  }
+};
+
+// ---------- 浏览器手动登录 & MFA ----------
+window.startBrowserLogin = async function (idx) {
+  try {
+    const res = await api(`/api/users/${idx}/browser-login`, "POST");
+    toast(res.message || "已打开浏览器，请手动完成登录与验证码");
+  } catch (err) {
+    toast(err.message);
+  }
+};
+
+window.openMfa = async function (idx) {
+  mfaUserIdx = idx;
+  const modal = document.getElementById("mfaModal");
+  const info = document.getElementById("mfaInfo");
+  const actions = document.getElementById("mfaActions");
+  const submitBtn = document.getElementById("btnSubmitMfa");
+  info.textContent = "正在尝试登录，请稍候…";
+  actions.style.display = "none";
+  submitBtn.style.display = "none";
+  document.getElementById("mfaCode").value = "";
+  modal.showModal();
+  try {
+    const res = await api(`/api/users/${idx}/mfa/start`, "POST");
+    if (!res.needsMfa) {
+      info.textContent = res.message || "登录成功";
+      toast("登录成功");
+    } else {
+      info.textContent = `${res.message}。点击下方按钮获取验证码后填入提交。`;
+      actions.style.display = "flex";
+      submitBtn.style.display = "inline-block";
+    }
+  } catch (err) {
+    info.textContent = "登录失败：" + err.message;
+  }
+};
+
+async function sendMfaCode(kind) {
+  try {
+    const res = await api(`/api/users/${mfaUserIdx}/mfa/send-code`, "POST", { kind });
+    toast(res.message || "验证码已发送");
+  } catch (err) {
+    toast(err.message);
+  }
+}
+document.getElementById("btnSendSms").onclick = () => sendMfaCode("phone");
+document.getElementById("btnSendEmail").onclick = () => sendMfaCode("email");
+document.getElementById("btnSubmitMfa").onclick = async () => {
+  try {
+    const res = await api(`/api/users/${mfaUserIdx}/mfa/submit`, "POST", {
+      code: document.getElementById("mfaCode").value.trim(),
+      trust: document.getElementById("mfaTrust").checked,
+    });
+    toast(res.message || "认证成功");
+    document.getElementById("mfaModal").close();
+  } catch (err) {
+    toast(err.message);
+  }
+};
+
+// ---------- 分析区控件 ----------
+document.getElementById("historyUserSelect").onchange = e => {
+  state.selectedUser = e.target.value;
+  refreshHistory();
+};
+
+document.querySelectorAll("[data-range]").forEach(btn => {
+  btn.onclick = () => {
+    state.historyRange = btn.getAttribute("data-range");
+    document.querySelectorAll("[data-range]").forEach(b => b.classList.toggle("active", b === btn));
+    refreshHistory();
+  };
+});
+
+document.querySelectorAll("[data-mode]").forEach(btn => {
+  btn.onclick = () => {
+    state.chartMode = btn.getAttribute("data-mode");
+    document.querySelectorAll("[data-mode]").forEach(b => b.classList.toggle("active", b === btn));
+    renderAnalytics();
+  };
+});
+
+document.getElementById("btnExportCsv").onclick = () => {
+  if (!state.selectedUser) {
+    toast("请先添加用户");
+    return;
+  }
+  const url = `/api/history/export?username=${encodeURIComponent(state.selectedUser)}&range=${encodeURIComponent(state.historyRange)}&token=${encodeURIComponent(TOKEN)}`;
+  window.open(url, "_blank");
+};
+
+// ---------- 顶部与卡片操作 ----------
+document.getElementById("btnSaveSettings").onclick = async () => {
+  try {
+    const res = await api("/api/settings", "PUT", {
+      intervalMinutes: document.getElementById("setInterval").value,
+      thresholdYuan: document.getElementById("setThreshold").value,
+      repeatNotifyHours: document.getElementById("setRepeat").value,
+      channelTags: document.getElementById("setTags").value,
+    });
+    state.config = res.config;
+    renderUsers();
+    refreshHistory();
+    toast("运行设置已保存");
+  } catch (err) {
+    toast(err.message);
+  }
+};
+
+document.getElementById("btnCheckNow").onclick = () =>
+  api("/api/monitor/check-now", "POST").then(() => toast("已触发立即检查")).catch(e => toast(e.message));
+document.getElementById("btnStart").onclick = () =>
+  api("/api/monitor/start", "POST").then(m => { state.monitor = m; renderMonitor(); }).catch(e => toast(e.message));
+document.getElementById("btnStop").onclick = () =>
+  api("/api/monitor/stop", "POST").then(m => { state.monitor = m; renderMonitor(); }).catch(e => toast(e.message));
+document.getElementById("btnTestNotify").onclick = () =>
+  api("/api/channels/test", "POST").then(() => toast("已发送测试推送，请查看日志")).catch(e => toast(e.message));
+document.getElementById("btnOpenDir").onclick = () =>
+  api("/api/app/open-dir", "POST").catch(e => toast(e.message));
+document.getElementById("btnClearLogs").onclick = () =>
+  api("/api/logs/clear", "POST").then(() => { document.getElementById("logBox").textContent = ""; });
+document.getElementById("btnSchedEnable").onclick = () =>
+  api("/api/scheduler/enable", "POST").then(s => { state.scheduler = s; renderScheduler(); toast("已注册系统定时任务"); }).catch(e => toast(e.message));
+document.getElementById("btnSchedDisable").onclick = () =>
+  api("/api/scheduler/disable", "POST").then(s => { state.scheduler = s; renderScheduler(); toast("已取消系统定时任务"); }).catch(e => toast(e.message));
+
+// ---------- 初始化与 SSE ----------
+async function init() {
+  const data = await api("/api/bootstrap");
+  document.getElementById("version").textContent = "v" + data.version;
+  state.config = data.config;
+  state.runtimeState = data.state;
+  state.monitor = data.monitor;
+  state.scheduler = data.scheduler;
+  renderSettings();
+  renderUsers();
+  renderChannels();
+  renderMonitor();
+  renderScheduler();
+  await refreshHistory();
+
+  const box = document.getElementById("logBox");
+  box.textContent = (data.logs || []).map(x => x.line).join("\n");
+  box.scrollTop = box.scrollHeight;
+
+  const es = new EventSource(`/api/events?token=${encodeURIComponent(TOKEN)}`);
+  let initialBootId = null;
+  es.addEventListener("hello", ev => {
+    const info = JSON.parse(ev.data);
+    if (initialBootId === null) {
+      initialBootId = info.bootId;
+    } else if (info.dev && info.bootId !== initialBootId) {
+      location.reload();
+    }
+  });
+  es.addEventListener("reload", () => location.reload());
+  es.addEventListener("log", ev => appendLog(JSON.parse(ev.data).line));
+  es.addEventListener("tick", ev => {
+    state.monitor.running = true;
+    state.monitor.seconds = JSON.parse(ev.data).seconds;
+    renderMonitor();
+  });
+  es.addEventListener("monitor", ev => {
+    state.monitor = JSON.parse(ev.data);
+    renderMonitor();
+  });
+  es.addEventListener("state", ev => {
+    state.runtimeState = JSON.parse(ev.data);
+    renderUsers();
+    refreshHistory();
+  });
+  es.addEventListener("config", ev => {
+    state.config = JSON.parse(ev.data);
+    renderSettings();
+    renderUsers();
+    renderChannels();
+    refreshHistory();
+  });
+  es.addEventListener("scheduler", ev => {
+    state.scheduler = JSON.parse(ev.data);
+    renderScheduler();
+  });
+  es.addEventListener("browser_login", ev => {
+    const info = JSON.parse(ev.data);
+    toast(info.message || (info.ok ? "浏览器登录成功" : "浏览器登录未完成"));
+  });
+}
+
+init().catch(err => toast("初始化失败：" + err.message));

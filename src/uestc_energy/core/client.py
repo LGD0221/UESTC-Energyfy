@@ -5,7 +5,8 @@ import time
 
 import requests
 
-from . import api, auth, secret
+from . import api, auth
+from ..storage import secret
 
 
 class UserNeedsMFA(Exception):
@@ -112,14 +113,34 @@ class Client:
         self._persist()
         self.log("二次认证通过：" + self.username)
 
+    def import_cookies(self, cookies: list) -> None:
+        """从浏览器登录导入捕获到的 Cookie 并加密持久化。"""
+        session = auth.new_session()
+        for item in cookies:
+            try:
+                session.cookies.set(
+                    item["name"],
+                    item["value"],
+                    domain=item.get("domain") or None,
+                    path=item.get("path") or "/",
+                )
+            except Exception:
+                continue
+        if not auth.portal_ready(session):
+            raise RuntimeError("导入的凭证中缺少门户会话 Cookie")
+        self.session = session
+        self.pending = None
+        self._persist()
+        self.log("已导入浏览器会话：" + self.username)
+
     # ---- 查询 ----
     def ensure(self) -> requests.Session:
         if self.session:
             return self.session
         if not self._restore():
             self.start_login()
-        else:
-            # 缓存可能已过期：先静默刷新一次门户会话（有 CAS 凭证就不用密码）
+        elif not auth.portal_ready(self.session):
+            # 只有没有门户会话 Cookie 时才尝试用 CAS 凭证静默刷新
             try:
                 auth.login(self.session, self.username, self.password, self.fingerprint)
                 self._persist()

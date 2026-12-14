@@ -1,8 +1,10 @@
-"""程序入口：带子命令时走命令行，否则打开图形面板。"""
+"""程序入口：带子命令时走命令行，否则启动系统托盘 + 本地 Web 面板。"""
 
 import os
 import sys
 import traceback
+
+CLI_COMMANDS = {"check", "run", "login", "notify", "web", "dev", "schedule", "help", "-h", "--help"}
 
 
 def _base_dir() -> str:
@@ -11,13 +13,26 @@ def _base_dir() -> str:
     return os.path.dirname(os.path.abspath(__file__))
 
 
+def _ensure_src_path() -> None:
+    if getattr(sys, "frozen", False):
+        return
+    src_dir = os.path.join(_base_dir(), "src")
+    if os.path.isdir(src_dir) and src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+
+
 def _startup_log(text: str) -> None:
-    """启动痕迹与崩溃信息落盘，避免无声退出后无从查起。"""
-    for base in (_base_dir(), os.environ.get("TEMP") or ""):
-        if not base:
+    """启动痕迹与崩溃信息落盘到 data/logs/startup.log，避免根目录杂乱。"""
+    candidates = [
+        os.path.join(_base_dir(), "data", "logs"),
+        os.environ.get("TEMP") or "",
+    ]
+    for folder in candidates:
+        if not folder:
             continue
         try:
-            with open(os.path.join(base, "startup.log"), "a", encoding="utf-8") as fh:
+            os.makedirs(folder, exist_ok=True)
+            with open(os.path.join(folder, "startup.log"), "a", encoding="utf-8") as fh:
                 fh.write(text + "\n")
             return
         except Exception:
@@ -55,6 +70,7 @@ def _hide_console() -> None:
 
 
 def main() -> int:
+    _ensure_src_path()
     argv = sys.argv[1:]
     if argv and argv[0] in {"version", "--version", "-V"}:
         from uestc_energy import __version__
@@ -62,24 +78,23 @@ def main() -> int:
         print("uestc-energy " + __version__)
         return 0
 
-    if argv and argv[0] in {"check", "run", "login", "notify", "help", "-h", "--help"}:
-        from uestc_energy.cli import main as cli_main
+    if argv and argv[0] in CLI_COMMANDS:
+        from uestc_energy.runtime.cli import main as cli_main
 
         return cli_main(["uestc-energy"] + argv)
 
     _startup_log("--- 启动 " + sys.executable + " | frozen=" + str(getattr(sys, "frozen", False)))
     try:
-        from uestc_energy.app import main as app_main
+        from uestc_energy.runtime.app import main as app_main
     except Exception:
-        _report("导入图形界面失败：\n" + traceback.format_exc())
+        _report("导入程序失败：\n" + traceback.format_exc())
         return 2
     _hide_console()
     try:
-        app_main()
+        return int(app_main() or 0)
     except Exception:
-        _report("图形界面启动失败：\n" + traceback.format_exc())
+        _report("启动失败：\n" + traceback.format_exc())
         return 3
-    return 0
 
 
 if __name__ == "__main__":

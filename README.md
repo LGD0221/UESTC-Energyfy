@@ -2,7 +2,7 @@
 
 电子科技大学「云中成电」宿舍电费监控：用统一身份认证的学号与密码自动换取门户会话，定时查询剩余电费，低于阈值时通过 Server酱（或 QQ 邮件）提醒，避免欠费自动断电。
 
-不依赖浏览器 Cookie、不依赖系统计划任务，程序自己倒计时。
+采用 **系统托盘 + 本地单页 Web 面板** 的轻量架构，既支持托盘常驻倒计时，也支持在面板内 **一键注册系统定时任务（零后台常驻）**。
 
 ## 它怎么工作
 
@@ -85,11 +85,14 @@
 ## 命令行
 
 ```bash
-python main.py check        # 查一次（用已保存的会话）
-python main.py login        # 交互式登录，保存会话（需要时输入验证码）
-python main.py run          # 持续轮询，按配置的间隔
-python main.py notify       # 给所有启用渠道发一条自检消息
-python main.py version      # 查看程序版本
+python main.py                    # 启动系统托盘并在浏览器打开本地 Web 面板
+python main.py web                # 仅启动本地 Web 面板（无托盘，可选 --port / --no-browser）
+python main.py check              # 查一次（用已保存的会话，适合系统定时任务）
+python main.py login              # 交互式登录，保存会话（需要时输入验证码）
+python main.py run                # 持续轮询，按配置的间隔
+python main.py notify             # 给所有启用渠道发一条自检消息
+python main.py schedule status    # 查看本机系统定时任务状态（enable / disable 一键开关）
+python main.py version            # 查看程序版本
 ```
 
 打包后的可执行文件同样支持这些子命令，例如 `uestc-energy-linux run`。
@@ -105,7 +108,7 @@ python main.py
 
 ```bash
 python -m pip install pyinstaller
-python -m PyInstaller --noconfirm --onefile --console --name uestc-energy --collect-submodules uestc_energy main.py
+python -m PyInstaller --noconfirm --onefile --console --name uestc-energy --collect-submodules uestc_energy --collect-data uestc_energy main.py
 ```
 
 产物在 `dist/`。
@@ -113,7 +116,7 @@ python -m PyInstaller --noconfirm --onefile --console --name uestc-energy --coll
 说明：单文件（`--onefile`）首次运行会把自己解压到临时目录，个别杀毒软件或受限环境会拦截这次解压（报 `failed to open target file`／`Permission denied`）。遇到时改用目录模式即可，功能完全一样：
 
 ```bash
-python -m PyInstaller --noconfirm --onedir --console --name uestc-energy --collect-submodules uestc_energy main.py
+python -m PyInstaller --noconfirm --onedir --console --name uestc-energy --collect-submodules uestc_energy --collect-data uestc_energy main.py
 ```
 
 仓库自带 GitHub Actions（`.github/workflows/build.yml`），推送 `v*` 标签会在 Windows 与 Linux 上各构建一份，并附到 Release。Release 说明会读取相邻版本标签之间的 Conventional Commit 消息，按新功能、问题修复、文档、构建与发布等类别自动生成。

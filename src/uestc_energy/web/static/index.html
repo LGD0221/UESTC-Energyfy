@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>UESTC 电费监控</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <div class="brand-icon">⚡</div>
+        <div>
+          <h1>UESTC 电费监控 <span id="version" class="muted"></span></h1>
+          <div class="sub" id="countdownText">未运行</div>
+        </div>
+      </div>
+      <div class="toolbar">
+        <span id="monitorBadge" class="badge badge-idle">未运行</span>
+        <button id="btnCheckNow">立即检查</button>
+        <button id="btnStart" class="btn-primary">开始监控</button>
+        <button id="btnStop">停止</button>
+        <button id="btnOpenDir">配置目录</button>
+        <button id="btnTheme" title="切换主题">🌓</button>
+      </div>
+    </header>
+
+    <!-- 历史趋势与日均耗电看板 -->
+    <section class="card">
+      <div class="card-head">
+        <h2>电费趋势与耗电估算</h2>
+        <div class="toolbar">
+          <select id="historyUserSelect" class="inline-select" aria-label="选择用户"></select>
+          <div class="seg-group">
+            <button type="button" class="seg-btn active" data-mode="balance">余额 (元)</button>
+            <button type="button" class="seg-btn" data-mode="kwh">电量 (度)</button>
+          </div>
+          <div class="seg-group">
+            <button type="button" class="seg-btn" data-range="24h">24h</button>
+            <button type="button" class="seg-btn active" data-range="7d">7天</button>
+            <button type="button" class="seg-btn" data-range="30d">30天</button>
+            <button type="button" class="seg-btn" data-range="all">全部</button>
+          </div>
+          <button type="button" id="btnExportCsv" class="btn-sm">导出 CSV</button>
+        </div>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">当前余额</div>
+          <div class="kpi-value" id="kpiBalance">-</div>
+          <div class="kpi-sub" id="kpiBalanceSub">等待查询</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">近 7 日日均消耗</div>
+          <div class="kpi-value" id="kpiDaily">-</div>
+          <div class="kpi-sub" id="kpiDailySub">自动剔除充值跳变</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">预计可用天数</div>
+          <div class="kpi-value" id="kpiDaysLeft">-</div>
+          <div class="kpi-sub" id="kpiDaysLeftSub">按日均消耗估算</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">预计触发告警</div>
+          <div class="kpi-value" id="kpiDaysThreshold">-</div>
+          <div class="kpi-sub" id="kpiDaysThresholdSub">距告警阈值天数</div>
+        </div>
+      </div>
+
+      <div class="charts-grid">
+        <div class="chart-panel">
+          <div class="chart-title">
+            <span id="trendTitle">剩余金额趋势（元）</span>
+            <span class="muted">绿点为充值事件</span>
+          </div>
+          <div id="trendChart" class="chart-wrap"></div>
+        </div>
+        <div class="chart-panel">
+          <div class="chart-title">
+            <span id="dailyTitle">每日消费金额（元）</span>
+            <span class="muted">近 14 日</span>
+          </div>
+          <div id="dailyChart" class="chart-wrap"></div>
+        </div>
+      </div>
+    </section>
+
+    <div class="grid-2">
+      <section class="card">
+        <div class="card-head">
+          <h2>运行设置</h2>
+          <button id="btnSaveSettings" class="btn-primary btn-sm">保存设置</button>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="setInterval">检查间隔（分钟）</label>
+            <input id="setInterval" type="number" min="1" step="1">
+          </div>
+          <div class="field">
+            <label for="setThreshold">全局告警阈值（元）</label>
+            <input id="setThreshold" type="number" step="0.5">
+          </div>
+          <div class="field">
+            <label for="setRepeat">重复提醒间隔（小时）</label>
+            <input id="setRepeat" type="number" min="0" step="1">
+          </div>
+          <div class="field">
+            <label for="setTags">全局渠道标签（逗号分隔）</label>
+            <input id="setTags" type="text" placeholder="留空表示全部启用渠道">
+          </div>
+        </div>
+      </section>
+
+      <section class="card sched-box">
+        <div>
+          <div class="card-head">
+            <h2>零常驻模式（系统定时任务）</h2>
+            <span id="schedBadge" class="badge badge-idle">检测中</span>
+          </div>
+          <div id="schedDetail" class="muted">注册后即使退出托盘程序，系统也会按检查间隔自动静默查询。</div>
+        </div>
+        <div id="schedCmd" class="sched-cmd" style="display:none"></div>
+        <div class="toolbar">
+          <button id="btnSchedEnable" class="btn-primary btn-sm">一键注册定时任务</button>
+          <button id="btnSchedDisable" class="btn-sm">取消定时任务</button>
+        </div>
+      </section>
+    </div>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>用户列表</h2>
+        <button id="btnAddUser" class="btn-primary btn-sm">+ 添加用户</button>
+      </div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead>
+            <tr>
+              <th>备注</th>
+              <th>学号</th>
+              <th>房间 / 电表</th>
+              <th>阈值</th>
+              <th>状态</th>
+              <th style="text-align:right">操作</th>
+            </tr>
+          </thead>
+          <tbody id="userBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>通知渠道（默认 Server酱；QQ 邮件可选）</h2>
+        <div class="toolbar">
+          <button id="btnTestNotify" class="btn-sm">测试推送</button>
+          <button id="btnAddChannel" class="btn-primary btn-sm">+ 添加渠道</button>
+        </div>
+      </div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead>
+            <tr>
+              <th>标签</th>
+              <th>类型</th>
+              <th>状态</th>
+              <th>目标（脱敏）</th>
+              <th style="text-align:right">操作</th>
+            </tr>
+          </thead>
+          <tbody id="channelBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>实时日志</h2>
+        <button id="btnClearLogs" class="btn-sm">清空</button>
+      </div>
+      <div id="logBox" class="log-box"></div>
+    </section>
+  </div>
+
+  <!-- 用户弹窗 -->
+  <dialog id="userModal">
+    <h3 id="userModalTitle" style="margin:0">添加用户</h3>
+    <div class="modal-fields">
+      <div class="field"><label>备注名</label><input id="uName" placeholder="如：宿舍 A-101"></div>
+      <div class="field"><label>学号 *</label><input id="uUsername" placeholder="统一身份认证账号"></div>
+      <div class="field"><label>统一身份认证密码</label><input id="uPassword" type="password" placeholder="编辑时留空则保留原密码"></div>
+      <div class="field"><label>单独阈值（元，留空用全局）</label><input id="uThreshold" type="number" step="0.5"></div>
+      <div class="field"><label>接收渠道标签（逗号分隔，留空用全局）</label><input id="uTags" placeholder="如：serverchan"></div>
+      <div class="field"><label>浏览器指纹（可选，免短信用）</label><input id="uFingerprint" placeholder="MULTIFACTOR_BROWSER_FINGERPRINT"></div>
+      <label class="check-row"><input id="uEnabled" type="checkbox" checked> 启用该用户</label>
+    </div>
+    <div class="modal-foot">
+      <button type="button" onclick="userModal.close()">取消</button>
+      <button type="button" class="btn-primary" id="btnSaveUser">保存</button>
+    </div>
+  </dialog>
+
+  <!-- 渠道弹窗 -->
+  <dialog id="channelModal">
+    <h3 id="channelModalTitle" style="margin:0">添加通知渠道</h3>
+    <div class="modal-fields">
+      <div class="field"><label>标签名 *</label><input id="cTag" placeholder="如：serverchan"></div>
+      <div class="field">
+        <label>类型</label>
+        <select id="cType">
+          <option value="serverchan">Server酱 (serverchan)</option>
+          <option value="email">SMTP 邮件 (email)</option>
+        </select>
+      </div>
+      <div id="cServerChanFields" class="modal-fields" style="margin:0">
+        <div class="field"><label>Server酱 SendKey</label><input id="cSendKey" type="password" placeholder="SCT... 或 sctp...t（编辑留空保留原值）"></div>
+      </div>
+      <div id="cEmailFields" class="modal-fields" style="margin:0;display:none">
+        <div class="field"><label>发件邮箱</label><input id="cUsername" placeholder="如：123456@qq.com"></div>
+        <div class="field"><label>SMTP 授权码</label><input id="cAuthCode" type="password" placeholder="编辑留空保留原值"></div>
+        <div class="field"><label>收件人（留空同发件邮箱）</label><input id="cTo"></div>
+        <div class="form-grid">
+          <div class="field"><label>SMTP 服务器</label><input id="cHost" value="smtp.qq.com"></div>
+          <div class="field"><label>端口</label><input id="cPort" type="number" value="465"></div>
+        </div>
+      </div>
+      <label class="check-row"><input id="cEnabled" type="checkbox" checked> 启用该渠道</label>
+    </div>
+    <div class="modal-foot">
+      <button type="button" onclick="channelModal.close()">取消</button>
+      <button type="button" class="btn-primary" id="btnSaveChannel">保存</button>
+    </div>
+  </dialog>
+
+  <!-- 二次认证弹窗 -->
+  <dialog id="mfaModal">
+    <h3 style="margin:0">统一身份认证 / 二次认证</h3>
+    <div class="modal-fields">
+      <div id="mfaInfo" class="muted">正在发起登录…</div>
+      <div id="mfaActions" style="display:none;flex-direction:column;gap:10px">
+        <div class="toolbar">
+          <button type="button" id="btnSendSms">发送短信验证码</button>
+          <button type="button" id="btnSendEmail">发送邮件验证码</button>
+        </div>
+        <div class="field"><label>验证码</label><input id="mfaCode" placeholder="请输入 6 位验证码"></div>
+        <label class="check-row"><input id="mfaTrust" type="checkbox" checked> 信任此设备（免后续频繁短信）</label>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" onclick="mfaModal.close()">关闭</button>
+      <button type="button" class="btn-primary" id="btnSubmitMfa" style="display:none">提交认证</button>
+    </div>
+  </dialog>
+
+  <div class="toast-wrap" id="toastWrap"></div>
+
+  <script>window.__APP_TOKEN__ = "__SESSION_TOKEN__";</script>
+  <script src="/static/charts.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

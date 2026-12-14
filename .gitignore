@@ -9,6 +9,7 @@ htmlcov/
 venv/
 
 # Local runtime data and secrets
+data/
 config.json
 config.json.tmp
 state.json
